@@ -72,7 +72,7 @@ Example entry:
 
 ### 5. Open a PR
 
-That's it. CI will validate your entry automatically. We'll review and merge. Once merged, your pack becomes available for installation.
+CI validates your entry and publishes the results in the **Validate Index** run summary. A maintainer may need to approve the workflow run for a fork. We'll review and merge your PR. Once merged, your pack becomes available for installation.
 
 ## Updating a pack
 

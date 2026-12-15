@@ -1,42 +1,32 @@
 name: Validate Index
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     paths:
       - 'index.json'
+      - '.github/workflows/validate-index.yml'
 
 permissions:
-  pull-requests: write
-  contents: write
+  contents: read
 
 jobs:
   validate:
     runs-on: ubuntu-latest
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
-      # Check out the BASE repo, not the PR head: this workflow runs under
-      # pull_request_target with contents/pull-requests write, so the scripts it
-      # executes must stay trusted. actions/checkout now refuses a fork head here.
+      # Check the proposed merge so changes already on main aren't regraded.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      # The PR's index.json is data, not code, so fetch just that one file and
-      # write it over the base copy so every validation step below reads the
-      # PR's index. Writing it anywhere else leaves the validators looking at
-      # main, where they would find no new packs and pass without checking the
-      # submission. `git show origin/main:index.json`, which "Detect
-      # new/changed packs" diffs against, still resolves through the ref.
-      - name: Fetch index.json from the PR
-        run: |
-          git fetch --no-tags origin "pull/${{ github.event.pull_request.number }}/head:pr-head"
-          git show pr-head:index.json > index.json
+          persist-credentials: false
 
       - name: Validate index.json schema
         id: schema
         run: |
           python3 << 'PYEOF'
-          import json, re, sys
+          import json, os, re, subprocess, sys
 
           with open('index.json') as f:
               data = json.load(f)
@@ -44,18 +34,12 @@ jobs:
           errors = []
 
           # quality is a CI-owned field (KTD9): an author must not set or change
-          # it. Load the value already on main so a hand-edited quality can be
+          # it. Load the value from the base commit so a hand-edited quality can be
           # rejected before merge, keeping a self-reported tier off main and Pages.
-          import subprocess as _sp
-          _base = _sp.run(['git', 'show', 'origin/main:index.json'],
-                          capture_output=True, text=True)
-          base_quality = {}
-          if _base.returncode == 0:
-              try:
-                  base_quality = {p['name']: p.get('quality')
-                                  for p in json.loads(_base.stdout).get('packs', [])}
-              except Exception:
-                  base_quality = {}
+          base_index = subprocess.check_output(
+              ['git', 'show', f'{os.environ["BASE_SHA"]}:index.json'], text=True)
+          base_quality = {p['name']: p.get('quality')
+                          for p in json.loads(base_index).get('packs', [])}
 
           # Check version
           if data.get('version') != 1:
@@ -139,22 +123,17 @@ jobs:
         id: detect
         if: always()
         run: |
-          python3 -c "
-          import json, sys
+          python3 << 'PYEOF'
+          import json, os, subprocess
 
           # Load PR version
           with open('index.json') as f:
               pr_data = json.load(f)
           pr_packs = {p['name']: p for p in pr_data.get('packs', [])}
 
-          # Load base version (main branch)
-          import subprocess
-          result = subprocess.run(['git', 'show', 'origin/main:index.json'], capture_output=True, text=True)
-          if result.returncode == 0:
-              base_data = json.loads(result.stdout)
-              base_packs = {p['name']: p for p in base_data.get('packs', [])}
-          else:
-              base_packs = {}
+          base_index = subprocess.check_output(
+              ['git', 'show', f'{os.environ["BASE_SHA"]}:index.json'], text=True)
+          base_packs = {p['name']: p for p in json.loads(base_index).get('packs', [])}
 
           # Find new or changed packs
           new_packs = []
@@ -185,7 +164,7 @@ jobs:
               print('No pack changes detected')
               with open('changed_packs.json', 'w') as f:
                   json.dump([], f)
-          "
+          PYEOF
 
       - name: Validate trust tier
         id: trust
@@ -754,11 +733,7 @@ jobs:
                               if not rel:
                                   continue
                               dest = os.path.join(pack_dir, rel)
-                              # Reject path-traversal members before writing. This job
-                              # runs on pull_request_target with contents:write and
-                              # extracts an unreviewed contributor tarball, so a crafted
-                              # member must not escape the temp dir (KTD11). Symlinks and
-                              # hardlinks fall through (only isdir/isfile are written).
+                              # Keep unreviewed tarball members inside the temp dir.
                               real_dest = os.path.realpath(dest)
                               real_root = os.path.realpath(pack_dir)
                               if real_dest != real_root and not real_dest.startswith(real_root + os.sep):
@@ -840,30 +815,9 @@ jobs:
             quality_*.md
           retention-days: 90
 
-      - name: Write verdict
+      - name: Write validation summary
         if: always()
         env:
-          SCHEMA_RESULT: ${{ steps.schema.outcome }}
-          TRUST_RESULT: ${{ steps.trust.outcome }}
-          SOURCES_RESULT: ${{ steps.sources.outcome }}
-          COVERAGE_RESULT: ${{ steps.coverage.outcome }}
-          QUALITY_RESULT: ${{ steps.quality.outcome }}
-        run: |
-          if [ "$SCHEMA_RESULT" = "success" ] && [ "$TRUST_RESULT" = "success" ] \
-             && [ "$SOURCES_RESULT" = "success" ] && [ "$COVERAGE_RESULT" = "success" ] \
-             && [ "$QUALITY_RESULT" = "success" ]; then
-            echo "pass" > verdict.txt
-          else
-            echo "fail" > verdict.txt
-          fi
-          echo "Verdict: $(cat verdict.txt)"
-
-      - name: Post review comment
-        if: always()
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           SCHEMA_RESULT: ${{ steps.schema.outcome }}
           TRUST_RESULT: ${{ steps.trust.outcome }}
           SOURCES_RESULT: ${{ steps.sources.outcome }}
@@ -871,9 +825,8 @@ jobs:
           QUALITY_RESULT: ${{ steps.quality.outcome }}
         run: |
           python3 << 'PYEOF'
-          import json, os, subprocess
+          import json, os
 
-          pr = os.environ['PR_NUMBER']
           schema_ok = os.environ.get('SCHEMA_RESULT') == 'success'
           trust_ok = os.environ.get('TRUST_RESULT') == 'success'
           sources_ok = os.environ.get('SOURCES_RESULT') == 'success'
@@ -1142,60 +1095,10 @@ jobs:
 
           # Verdict
           if all_ok:
-              lines.append("All checks passed. Auto-approving and enabling auto-merge.")
+              lines.append("All checks passed. Ready for maintainer review.")
           else:
               lines.append("Some checks failed. Please fix the issues above and push again.")
 
-          comment = '\n'.join(lines)
-
-          # Post comment
-          subprocess.run(
-              ['gh', 'pr', 'comment', pr, '--body', comment],
-              check=True
-          )
-          print("Posted review comment")
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('\n'.join(lines) + '\n')
           PYEOF
-
-      - name: Auto-approve
-        if: always()
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          VERDICT=$(cat verdict.txt 2>/dev/null || echo "fail")
-          if [ "$VERDICT" = "pass" ]; then
-            gh pr review "$PR_NUMBER" --approve --body "All automated checks passed."
-            echo "PR approved"
-          else
-            echo "Skipping approval — checks did not pass"
-          fi
-
-      - name: Enable auto-merge
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          VERDICT=$(cat verdict.txt 2>/dev/null || echo "fail")
-          if [ "$VERDICT" = "pass" ]; then
-            gh pr merge "$PR_NUMBER" --auto --squash --delete-branch || echo "Auto-merge could not be enabled (branch protection may not be configured)"
-            echo "Auto-merge enabled"
-          else
-            echo "Skipping auto-merge — checks did not pass"
-          fi
-
-      - name: Trigger openpeon.com rebuild
-        if: always()
-        env:
-          VERCEL_DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
-        run: |
-          VERDICT=$(cat verdict.txt 2>/dev/null || echo "fail")
-          if [ -z "$VERCEL_DEPLOY_HOOK" ]; then
-            echo "VERCEL_DEPLOY_HOOK not configured — skipping rebuild trigger"
-          elif [ "$VERDICT" = "pass" ]; then
-            echo "Triggering openpeon.com rebuild..."
-            curl -fSL -X POST "$VERCEL_DEPLOY_HOOK"
-          else
-            echo "Skipping rebuild — checks did not pass"
-          fi

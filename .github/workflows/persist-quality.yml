@@ -2,12 +2,9 @@ name: Persist Quality
 
 # Post-merge persistence of the CI-computed quality tier into index.json on main.
 #
-# The PR path (validate-index.yml) runs on pull_request_target and cannot push a
-# computed tier back to a contributor's fork branch, so main is the single source
-# of truth that GitHub Pages serves (KTD2). After a pack lands on main, this job
-# grades the changed pack(s), maps the verdict to the quality enum, and writes
-# that tier into the pack's entry. The write-back commit carries [skip ci], which
-# GitHub honors for push events, so it does not re-trigger this workflow.
+# PR validation has read-only access. After a pack lands on main, this job
+# grades the changed packs and opens a PR to record their tiers in the index
+# served by GitHub Pages.
 
 on:
   push:
@@ -122,7 +119,6 @@ jobs:
           PYEOF
 
       - name: Open a PR with the computed tier(s)
-        id: commit
         if: steps.detect.outputs.count != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -130,9 +126,7 @@ jobs:
           # This opens a PR rather than pushing to main. main requires the
           # `validate` status check, and a direct push carries no such check, so
           # the protected-branch hook declined it and the tier was never written
-          # (KTD2's source of truth silently went stale for a month). A PR gets
-          # its own validate run and auto-merges, which is the same route
-          # backfill-quality already takes for the catalog-wide grade.
+          # (KTD2's source of truth silently went stale for a month).
           if git diff --quiet index.json; then
             echo "No quality change to persist"
             exit 0
@@ -163,15 +157,14 @@ jobs:
           # long-lived push-to-main credential in repo secrets.
           gh pr merge "$PR_URL" --squash --auto --delete-branch 2>/dev/null || \
             echo "::notice::Auto-merge unavailable (bot PRs get no validate run). $PR_URL is open for a maintainer to merge."
-          echo "pushed=true" >> "$GITHUB_OUTPUT"
 
       - name: Trigger openpeon.com rebuild
-        if: steps.commit.outputs.pushed == 'true'
+        if: ${{ !cancelled() }}
         env:
           VERCEL_DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
         run: |
-          # The deploy hook fires only on the PR path in validate-index.yml, so
-          # without this POST the badge would wait for the site's 24h revalidate.
+          # The site reads main. Rebuild after the index lands, even when there
+          # are no quality changes to write back.
           if [ -z "$VERCEL_DEPLOY_HOOK" ]; then
             echo "VERCEL_DEPLOY_HOOK not configured; skipping rebuild trigger"
           else
